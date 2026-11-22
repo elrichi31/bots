@@ -5,10 +5,12 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ContextBreakdown } from "../../shared/context-breakdown.ts";
 import { WIDGET_SAMPLES } from "../../shared/widget-samples.ts";
 import { createAgentCard } from "../chat-widgets.ts";
 import { DATA_DIR } from "../config.ts";
 import type { ModelSelection } from "../contracts.ts";
+import { startFresh } from "../fresh-start.ts";
 import { json, readBody } from "../harness/http.ts";
 import { createRunOwners } from "../host/run-owner.ts";
 import { promptWithReply } from "../replies.ts";
@@ -16,7 +18,9 @@ import type { RequestAuth } from "../request-auth.ts";
 import { acceptedSendMatch, sendFingerprint, SendSequencer } from "../send-idempotency.ts";
 import { _queuedCount, drainSteeredMessages, queuedSteeredMessage, queueSteeredMessage } from "../steer-queue.ts";
 import { Store, type Message } from "../store.ts";
+import { sendingSession } from "../sending-sessions.ts";
 import { typedWords } from "../typed-sends.ts";
+import { USER_ERROR } from "../user-errors.ts";
 import { createBotMessageRoutes, type BotMessageRouteDeps } from "./bot-messages.ts";
 import { dispatchRoutes } from "./table.ts";
 
@@ -74,6 +78,7 @@ async function fixture(over: Partial<Record<keyof BotMessageRouteDeps, unknown>>
         if (match.kind === "conflict") throw Object.assign(new Error("sendId already belongs to another message"), { status: 409 });
         if (match.kind === "match") return { ok: true as const, threadId: input.threadId, message: match.message };
         const waiting = queuedSteeredMessage(input.botId, input.threadId, input.sendId);
+        if (waiting && (waiting.text !== input.text || waiting.replyToId !== input.replyTo?.id)) throw Object.assign(new Error("sendId already belongs to another message"), { status: 409 });
         if (waiting) return { ok: true as const, queued: true as const, queueId: waiting.id, threadId: input.threadId };
       }
       if (state.busy) {
@@ -131,7 +136,8 @@ async function fixture(over: Partial<Record<keyof BotMessageRouteDeps, unknown>>
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     try {
-      const auth = { kind: "loopback", scopes: ["admin"] } as RequestAuth;
+      const session = req.headers["x-test-session"];
+      const auth = (typeof session === "string" ? { kind: "session", session: { id: session }, scopes: ["admin"] } : { kind: "loopback", scopes: ["admin"] }) as RequestAuth;
       const handled = await dispatchRoutes(routes, { req, res, url, path: url.pathname, method: req.method ?? "GET", auth, json, readBody });
       if (!handled) json(res, 404, { from: "inline routes" });
     } catch (error) {
@@ -142,8 +148,8 @@ async function fixture(over: Partial<Record<keyof BotMessageRouteDeps, unknown>>
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  const post = async (body: unknown, suffix = "") => {
-    const response = await fetch(`${base}/api/bots/${bot.id}/messages${suffix}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const post = async (body: unknown, suffix = "", headers: Record<string, string> = {}) => {
+    const response = await fetch(`${base}/api/bots/${bot.id}/messages${suffix}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json() as Record<string, any> };
   };
   const edit = async (messageId: string, body: unknown) => {
@@ -161,8 +167,46 @@ async function fixture(over: Partial<Record<keyof BotMessageRouteDeps, unknown>>
   };
   const row = (id: string, thread = threadId): Message => store.messagesFor(thread).find((message) => message.id === id)!;
   const sent = (thread = threadId): Message[] => store.messagesFor(thread).filter((message) => message.role === "user");
-  return { store, bot, threadId, state, post, edit, cancelQueued, show, row, sent, patches: vi.spyOn(store, "patchMessage") };
+  const context = async () => {
+    const response = await fetch(`${base}/api/bots/${bot.id}/context`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ threadId }) });
+    return { status: response.status, body: await response.json() as Record<string, any> };
+  };
+  return { store, bot, threadId, state, post, edit, cancelQueued, context, show, row, sent, patches: vi.spyOn(store, "patchMessage") };
 }
+
+describe("POST /api/bots/:id/context", () => {
+  const counted: ContextBreakdown = { tokens: 6000, window: 200000, categories: [{ id: "messages", kind: "used", tokens: 6000 }] };
+  /** An engine that has been asked and answers only when the test lets it. */
+  function engine() {
+    let asked!: () => void;
+    let answer!: (breakdown: ContextBreakdown) => void;
+    const reached = new Promise<void>((resolve) => { asked = resolve; });
+    const reply = new Promise<ContextBreakdown>((resolve) => { answer = resolve; });
+    const registry = { get: () => ({ instanceId: "claude", driverKind: "claudeAgent", adapter: { contextBreakdown: () => { asked(); return reply; } } }) };
+    return { registry, reached, answer };
+  }
+
+  it("returns the engine's count for the conversation it still holds", async () => {
+    const { registry, reached, answer } = engine();
+    const { context, threadId } = await fixture({ registry });
+    const reading = context();
+    await reached;
+    answer(counted);
+    expect(await reading).toEqual({ status: 200, body: { threadId, breakdown: counted } });
+  });
+
+  it("drops a count the engine returns after the person started fresh while it was counting", async () => {
+    const { registry, reached, answer } = engine();
+    const { store, bot, context, threadId } = await fixture({ registry });
+    store.appendMessage(threadId, { role: "user", kind: "text", text: "hello" });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "hi" });
+    const reading = context();
+    await reached;
+    expect(startFresh(store, bot.id, threadId)).not.toBeNull();
+    answer(counted);
+    expect(await reading).toEqual({ status: 200, body: { threadId, breakdown: null } });
+  });
+});
 
 describe("editing a message with no AI", () => {
   it("says what a Send says on a team, and starts no turn", async () => {
@@ -177,6 +221,44 @@ describe("editing a message with no AI", () => {
     const { store, threadId, edit } = await fixture({ registry: { get: () => undefined }, noAiRefusal: () => null });
     const sent = store.appendMessage(threadId, { role: "user", kind: "text", text: "Hello" });
     expect((await edit(sent.id, { threadId, text: "Hello again" })).body.error).toContain("is unavailable");
+  });
+});
+
+describe("Retry on a line a caller sent through the Bot API", () => {
+  const apiRetry = (calls: Array<[string, string, Message, string | undefined]>, store: () => Store) => ({
+    botApiRetry: async (botId: string, threadId: string, source: Message, sendId?: string) => {
+      calls.push([botId, threadId, source, sendId]);
+      if (source.via !== "api") return null;
+      return store().branchMessage(threadId, source.id, source.text!.trim(), sendId, undefined, undefined, { via: "api" });
+    },
+  });
+
+  it("hands the same words on a caller's line to the Bot API, which runs them as the call ran", async () => {
+    const calls: Array<[string, string, Message, string | undefined]> = [];
+    let held: Store | undefined;
+    const { store, bot, threadId, state, edit } = await fixture(apiRetry(calls, () => held!));
+    held = store;
+    const sent = store.appendMessage(threadId, { role: "user", kind: "text", text: "Sum up the report\n", via: "api" });
+    const answer = await edit(sent.id, { threadId, text: "Sum up the report", sendId: SEND });
+    expect(answer).toMatchObject({ status: 202, body: { ok: true, message: { text: "Sum up the report", via: "api", sendId: SEND } } });
+    expect(calls).toEqual([[bot.id, threadId, expect.objectContaining({ id: sent.id }), SEND]]);
+    expect(state.started).toEqual([]);
+  });
+
+  it("keeps new words on a caller's line, and the same words on a person's line, an ordinary edit", async () => {
+    const calls: Array<[string, string, Message, string | undefined]> = [];
+    let held: Store | undefined;
+    const { store, threadId, state, edit } = await fixture(apiRetry(calls, () => held!));
+    held = store;
+    const sent = store.appendMessage(threadId, { role: "user", kind: "text", text: "Sum up the report", via: "api" });
+    expect((await edit(sent.id, { threadId, text: "Sum up the other report" })).status).toBe(202);
+    const mine = store.appendMessage(threadId, { role: "user", kind: "text", text: "Mine" });
+    expect((await edit(mine.id, { threadId, text: "Mine" })).status).toBe(202);
+    expect(calls).toEqual([]);
+    expect(state.started).toMatchObject([
+      { text: "Sum up the other report", opts: { editedMessageId: sent.id } },
+      { text: "Mine", opts: { editedMessageId: mine.id } },
+    ]);
   });
 });
 
@@ -261,6 +343,35 @@ describe("POST /api/bots/:id/messages and who typed it", () => {
     const relayed = await post({ threadId, sendId: OTHER_SEND, text: words, expectedActiveLeafId: store.activeLeaf(threadId), expectedApprovalMode: "ask" }, "/guarded");
     expect(relayed.status, JSON.stringify(relayed.body)).toBe(202);
     expect(typedWords(threadId, [relayed.body.message])).toBe("");
+  });
+
+  it("notes the signed-in session that sent a line, so a Cloud's bot knows which lent computer they type on", async () => {
+    const { threadId, post } = await fixture();
+    expect((await post({ threadId, sendId: SEND, text: words }, "", { "x-test-session": "pc-session" })).status).toBe(202);
+    expect(sendingSession(threadId, SEND)).toBe("pc-session");
+    expect((await post({ threadId, sendId: OTHER_SEND, text: words })).status).toBe(202);
+    expect(sendingSession(threadId, OTHER_SEND)).toBeUndefined();
+  });
+
+  it("keeps the first sender's session when a conflicting send reuses a queued line's sendId", async () => {
+    const { threadId, post, state } = await fixture();
+    state.busy = true;
+    const first = await post({ threadId, sendId: SEND, text: words }, "", { "x-test-session": "pc-session" });
+    expect(first.status).toBe(202);
+    expect(first.body).toMatchObject({ queued: true });
+    const conflict = await post({ threadId, sendId: SEND, text: "Something else" }, "", { "x-test-session": "laptop-session" });
+    expect(conflict.status, JSON.stringify(conflict.body)).toBe(409);
+    expect(sendingSession(threadId, SEND)).toBe("pc-session");
+  });
+
+  it("notes no session for a refused send, so an accepted retry from another session names its own", async () => {
+    const { threadId, post, state } = await fixture();
+    state.refuse = new DirectSendRefused(409, { error: "This workspace is at its spend limit.", code: "spend_cap" });
+    expect((await post({ threadId, sendId: SEND, text: words }, "", { "x-test-session": "pc-session" })).status).toBe(409);
+    expect(sendingSession(threadId, SEND)).toBeUndefined();
+    state.refuse = null;
+    expect((await post({ threadId, sendId: SEND, text: words }, "", { "x-test-session": "laptop-session" })).status).toBe(202);
+    expect(sendingSession(threadId, SEND)).toBe("laptop-session");
   });
 
   it("does not take a bare loopback send as a person's on a headless server, where it may be a bot's shell", async () => {
@@ -544,6 +655,15 @@ describe("POST /api/bots/:id/messages with widgetAction", () => {
     expect((await post({ threadId, text: "Hold off until Monday", replyToId: widgetId })).status).toBe(202);
     expect(sent().map((message) => [message.text, message.replyToId])).toEqual([["Hello", undefined], ["Hold off until Monday", widgetId]]);
     expect(state.accepted.map((input) => input.replyTo?.id)).toEqual([undefined, widgetId]);
+  });
+});
+
+describe("a typed answer to a card the server refuses", () => {
+  it("returns the refusal with its language-pack key, like a pressed card's", async () => {
+    const error = USER_ERROR["serverError.card.cloudOwnerOnly"];
+    const { threadId, post, sent } = await fixture({ typedCardAnswer: async () => ({ status: 403, error }) });
+    expect(await post({ threadId, text: "allow" })).toEqual({ status: 403, body: { error, errorKey: "serverError.card.cloudOwnerOnly" } });
+    expect(sent()).toEqual([]);
   });
 });
 

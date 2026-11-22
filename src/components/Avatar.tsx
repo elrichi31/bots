@@ -44,6 +44,7 @@ export type MausAvatarProps = {
   forward?: boolean;
   lookAround?: number;
   trackPointer?: boolean;
+  /** Left out, the mascot moves only while its state is an activity or a beat plays; at rest it holds still until the pointer comes near. */
   animated?: boolean;
   bodyId?: BotBodyId;
   gradient?: [string, string, string];

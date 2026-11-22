@@ -62,8 +62,10 @@ describe("mascot facial feature colors", () => {
 
   it("keeps default inks when an override is reset or comes from an older profile", () => {
     expect(renderBot({ color: "chrome", mascotFaceColor: null })).toContain('fill="#1E2833"');
-    expect(renderBot({ mascotBody: "pumpkin" })).toContain('stroke="#0d0a10"');
     expect(renderBot({})).toContain('fill="#ffffff"');
+    const carved = renderBot({ mascotBody: "ghost" });
+    expect(carved).toContain("<mask");
+    expect(carved).not.toMatch(/stroke="#(?:ffffff|0d0a10)"/);
   });
 
   it("does not paint features over an uploaded image", () => {

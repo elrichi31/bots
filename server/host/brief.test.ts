@@ -215,6 +215,19 @@ describe("the brief", () => {
     expect(actions.filter(([, type]) => type === "open_thread")).toHaveLength(3);
   });
 
+  it("takes a routine's real run for its latest, not a row that only counts occurrences skipped behind it", async () => {
+    const s = setup({ needsYou: [{ kind: "signed-out", id: "x", at: 0, instanceId: "claude", botIds: [] }] });
+    const base = { routineId: "tidy", routineName: "Tidy my inbox", target: "bot" as const, botId: s.chief.id, runOn: "maus" as const, manual: false };
+    const done: RoutineRun = { ...base, id: "done", scheduledFor: s.now(), status: "completed", createdAt: s.now(), finishedAt: s.now() + 1_000, output: "Filed twelve emails." };
+    const counted: RoutineRun = { ...base, id: "counted", scheduledFor: s.now() + 500, status: "missed", createdAt: s.now() + 500, finishedAt: s.now() + 2_000, seenAt: s.now() + 500,
+      error: "Skipped because the previous run of this routine is still running", skipped: { count: 1, firstAt: s.now() + 500, lastAt: s.now() + 500, behind: "done" } };
+    s.runs.push(done, counted);
+    await s.brief.active("desktop", "UTC");
+    expect(s.shown()).toContain("Filed twelve emails.");
+    expect(s.shown()).not.toContain("Skipped because");
+    expect(s.shown()).not.toContain("missed");
+  });
+
   it("a watch run's answer becomes rows and a prep card, and tells the person once", async () => {
     const s = setup();
     await s.brief.active("desktop", "UTC");
@@ -266,6 +279,29 @@ describe("the brief", () => {
     expect(await s.brief.active("desktop")).toEqual({ returned: true });
     s.restart();
     expect(s.brief.dismissedFrom()).toEqual(["ada@x.test"]);
+  });
+
+  it("Dismiss on an earlier day's brief takes the row off today's, with no turn, after a restart too", async () => {
+    const s = setup();
+    await s.brief.active("desktop", "UTC");
+    s.items.set("chk-1", { mail: [ada], prep: [] });
+    await s.brief.consume(s.watchRun("chk-1", '{"important": [{"id": "m1", "why": "Needs a reply.", "needsReply": false}]}'), "turn-1");
+    const yesterday = s.card()!;
+    s.advance(24 * 60 * MINUTE);
+    await s.brief.active("desktop");
+    expect(s.card()!.id).not.toBe(yesterday.id);
+    expect(s.shown()).toContain("Q3 numbers");
+    s.restart();
+    // Sorted again after the restart, so the row is on today's card before the press and only the press takes it off.
+    s.items.set("chk-2", { mail: [ada], prep: [] });
+    await s.brief.consume(s.watchRun("chk-2", '{"important": [{"id": "m1", "why": "Needs a reply.", "needsReply": false}]}'), "turn-1");
+    expect(s.failed).toEqual([]);
+    expect(s.shown()).toContain("Q3 numbers");
+    const dismiss = { type: "dismiss_row", payload: { messageId: "m1" } };
+    expect(s.brief.serverPress(s.chief, s.thread(), yesterday.id, dismiss, guest)).toBe("refused");
+    expect(s.brief.serverPress({ id: "someone-else" }, s.thread(), yesterday.id, dismiss, owner)).toBeNull();
+    expect(s.brief.serverPress(s.chief, s.thread(), yesterday.id, dismiss, owner)).toBe("handled");
+    await vi.waitFor(() => expect(s.shown()).not.toContain("Q3 numbers"));
   });
 
   it("a Draft a reply press carries the email as records, by its id only", async () => {
