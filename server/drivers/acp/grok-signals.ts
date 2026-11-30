@@ -34,11 +34,17 @@ export const GROK_PROMPT_COMPLETION: AcpPromptCompletion = {
   },
 };
 
+/** A provider the Grok CLI serves (say an OpenAI-compatible router) can throttle for a moment on its own; these words say
+ * so, where the Grok plan's quota would not. */
+const TRANSIENT_RATE_LIMIT = /\brate_limit_error\b|\bsemaphore timeout\b|\btoo many requests\b/i;
+
 /** A prompt Grok ended for a rate limit, after its own retries: the account's usage limit, unless its words name another
- * cause (a server error, an overload, no credit), which then keeps its own words. */
+ * cause (a server error, an overload, no credit), which keeps its own words — or a provider's own transient throttle, which
+ * stays a rate limit a retry can clear, not a quota to wait out. */
 function grokLimitFailure(said: string): AcpReportedFailure | undefined {
   const kind = engineFailureKind(said);
   if (kind !== null && kind !== "usage_limit" && kind !== "rate_limit") return undefined;
+  if (kind !== "usage_limit" && TRANSIENT_RATE_LIMIT.test(said)) return new AcpReportedFailure(engineFailure("Grok", said, { kind: "rate_limit", status: null })!, false);
   return new AcpReportedFailure(engineFailure("Grok", said, { kind: "usage_limit", status: null })!, true);
 }
 
@@ -50,7 +56,14 @@ export async function grokPromptOutcome(): Promise<(result: unknown) => Promise<
   };
 }
 
+/** grok 1.0.41's words when its sign-in check failed for a moment while it stays signed in: its own 401 line comes first,
+ * so the raw text reads as a sign-out, and a routine run would stop for a sign-in nobody needs to do. */
+const GROK_AUTH_BLIP = /\bAuthentication is temporarily unavailable\b[\s\S]*\bstill signed in\b/i;
+
 export function grokReportedFailure(error: unknown): Error | undefined {
+  if (error instanceof Error && GROK_AUTH_BLIP.test(error.message)) {
+    return new AcpReportedFailure({ message: "Grok couldn't confirm its sign-in for a moment (often a network error right after waking). It is still signed in: try again in a few seconds." }, false);
+  }
   if ((error as { code?: unknown } | null)?.code !== GROK_RATE_LIMITED) return undefined;
   return grokLimitFailure(error instanceof Error ? error.message : "");
 }

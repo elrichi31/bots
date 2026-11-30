@@ -28,6 +28,7 @@ describe("MausAvatar body", () => {
   it("wears the body it is given", () => {
     const markup = render({ bodyId: "star" });
     expect(markup).toContain('data-grok-body="star"');
+    expect(render({ bodyId: "obj-mug" })).toContain('data-object-body="mug"');
   });
 
   it("falls back to the Grok blob for an unknown body", () => {
@@ -49,7 +50,7 @@ describe("MausAvatar body", () => {
 describe("mascot facial feature colors", () => {
   it.each(["white", "black"] as const)("uses %s for both eyes and mouth on every body type", (mascotFaceColor) => {
     const ink = mascotFaceColor === "white" ? "#ffffff" : "#000000";
-    for (const mascotBody of ["cursor", "star", "pumpkin", "vampire"] as const) {
+    for (const mascotBody of ["cursor", "pumpkin", "vampire"] as const) {
       for (const color of ["green", "chrome"] as const) {
         const markup = renderBot({ color, mascotBody, mascotFaceColor });
         expect(markup).toContain(`fill="${ink}"`);
@@ -117,11 +118,21 @@ describe("BotAvatar's two avatar outcomes", () => {
 });
 
 describe("theme hooks on faces", () => {
-  it("marks a bot's picture, its gradient mascot and its carved mascot, and leaves a decorative mascot unmarked", () => {
+  it("marks a bot's picture, its gradient, carved and object mascots, and leaves a decorative mascot unmarked", () => {
     expect(renderBot({ avatarUrl: "/api/attachments/a.png", avatarCrop: "circle" })).toMatch(/<span data-avatar="picture" data-avatar-kind="bot"/);
     expect(renderBot({})).toMatch(/<span data-avatar="mascot" data-avatar-kind="bot"/);
     expect(renderBot({ mascotBody: "ghost" })).toMatch(/<span data-avatar="mascot" data-avatar-kind="bot"/);
+    expect(renderBot({ mascotBody: "obj-ghost" })).toMatch(/<span data-avatar="mascot" data-avatar-kind="bot"/);
     expect(render({})).not.toContain("data-avatar");
+  });
+
+  it("says which state a bot's custom picture is in, so a theme can show it", () => {
+    const picture = (state?: MausAvatarProps["state"]) => renderToStaticMarkup(createElement(BotAvatar, {
+      bot: { color: "green", avatarUrl: "/api/attachments/a.png", avatarCrop: "circle" }, animated: false, ...(state ? { state } : {}),
+    }));
+    expect(picture("working")).toMatch(/data-avatar="picture"[^>]*data-bot-state="working"/);
+    expect(picture("thinking")).toContain('data-bot-state="thinking"');
+    expect(picture(), "a picture with no state is idle").toContain('data-bot-state="idle"');
   });
 
   it("marks the person's picture and their initials", () => {

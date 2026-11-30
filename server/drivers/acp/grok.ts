@@ -19,6 +19,7 @@ import type { AcpPromptSteer } from "./steer.ts";
 import { bundledEngineCatalog } from "../../model-manifest/bundled.ts";
 import { currentEngineCatalog } from "../../model-manifest/manifest.ts";
 import { ENGINE_MODEL_ID } from "../../model-manifest/schema.ts";
+import { REMOTE_MCP_STARTUP_MS } from "../../mcp-http.ts";
 import type { AcpQuestionRequest } from "./question-requests.ts";
 import { allowsTool, canUseMcpServer, narrowsNativeTools, parseToolScope } from "../../../shared/tool-scope.ts";
 import { OWN_APPS_SERVER } from "../../../shared/own-apps.ts";
@@ -150,6 +151,21 @@ export function readGrokModelCatalog(env: Record<string, string | undefined> = p
     default: configuredDefault && seen.has(configuredDefault) ? configuredDefault : fixed.default,
     options,
   };
+}
+
+/** What a person reads when Grok refused `model` and its session listed the models this sign-in offers without it; null
+ * when the session listed none, or listed this one (then the refusal was something else). */
+export function grokModelNotOffered(model: string, sessionModels: readonly { modelId?: string }[]): string | null {
+  const offered = [...new Set(sessionModels.map((entry) => entry.modelId).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  if (offered.length === 0 || offered.includes(model)) return null;
+  const list = offered.length === 1 ? offered[0] : `${offered.slice(0, -1).join(", ")} and ${offered.at(-1)}`;
+  // "can't use the model" keeps a routine from retrying a run that would be refused the same way (retry.ts).
+  return `Grok can't use the model ${model} here: this Grok sign-in offers ${list}, so choose ${offered.length === 1 ? "it" : "one of those"} for this bot.`;
+}
+
+/** Grok's answer to set_model for a model it does not know: JSON-RPC invalid params, or its "unknown model id" words. */
+function unknownGrokModel(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === -32602 || /\bunknown model\b/i.test(error instanceof Error ? error.message : String(error));
 }
 
 function suggestGrokSlug(host: string, model: string, taken: Set<string>): string {
@@ -482,7 +498,7 @@ export function grokPermissionRequest(params: Record<string, any>): Record<strin
   };
 }
 
-const support: AcpSupport = {
+export const GROK_SUPPORT: AcpSupport = {
   driverKind: "grokAgent",
   questionRequests: {
     "_x.ai/ask_user_question": GROK_ASK_USER_QUESTION,
@@ -537,7 +553,11 @@ const support: AcpSupport = {
     ...(turn.effort ? ["--reasoning-effort", turn.effort] : []),
     "stdio",
   ],
-  spawnContractArgs: (config, turn) => grokContractArgs(support.spawnArgs(config, turn), turn),
+  oneShotModel: (model, env) => {
+    const resolved = ensureGrokInjectSlug(model, env);
+    return resolved !== "default" && SLUG.test(resolved) ? resolved : undefined;
+  },
+  spawnContractArgs: (config, turn) => grokContractArgs(GROK_SUPPORT.spawnArgs(config, turn), turn),
   loadReplayQuietMs: (turn) => narrowsNativeTools(turn.toolScope) ? undefined : GROK_LOAD_REPLAY_QUIET_MS,
   permissionRequest: grokPermissionRequest,
 
@@ -551,7 +571,7 @@ const support: AcpSupport = {
   toolScopeCacheKey: ({ config, env, cwd }) => JSON.stringify(grokInheritedProfile(config.cli, env, cwd) ?? null),
 
   // -m on argv is not enough: session/new still starts on [models].default.
-  async configureSession({ request, sessionId, turn, currentModelId, currentEffort, effortApplied, configOptions }) {
+  async configureSession({ request, sessionId, turn, sessionModels, currentModelId, currentEffort, effortApplied, configOptions }) {
     if (turn.toolScope !== undefined) {
       const available = new Set([
         ...(turn.integrations?.agents ? ["agents"] : []), ...(turn.integrations?.composio ? ["composio"] : []), ...(turn.integrations?.composioOwn ? [OWN_APPS_SERVER] : []),
@@ -559,7 +579,9 @@ const support: AcpSupport = {
         ...(turn.integrations?.data ? ["data"] : []), ...(turn.integrations?.email ? ["email"] : []), ...(turn.integrations?.device ? ["device"] : []),
         ...Object.keys(turn.integrations?.custom ?? {}),
       ].filter((name) => canUseMcpServer(turn.toolScope, name)));
-      const deadline = Date.now() + 10_000;
+      // Grok bounds a server that never comes up with its own startup_timeout_sec; this only bounds the confirmation, no
+      // shorter than the wait a remote MCP server gets elsewhere.
+      const deadline = Date.now() + REMOTE_MCP_STARTUP_MS;
       for (;;) {
         const reply = await request("_x.ai/mcp/list", { sessionId, cache: true }, 10_000);
         const catalog = reply?.result;
@@ -590,6 +612,10 @@ const support: AcpSupport = {
       try {
         await request("session/set_model", { sessionId, modelId: turn.model });
       } catch (e) {
+        // Refused as unknown, and missing from the models this sign-in offers: this turn ends at once, since a new process
+        // would be refused the same way, and the process is retired, so the next turn reads the list afresh.
+        const notOffered = unknownGrokModel(e) ? grokModelNotOffered(turn.model, sessionModels) : null;
+        if (notOffered) throw Object.assign(new Error(notOffered), { acpSessionFailure: true });
         throw new LiveSwitchRefused(
           `Grok rejected model "${turn.model}" via session/set_model: ${(e as Error).message}. ` +
             `Check that grok is current (1.0.6+ supports it) and that this slug exists in ~/.grok/config.toml.`,
@@ -630,4 +656,4 @@ const support: AcpSupport = {
   buildPromptText: (turn) => (turn.system ? `${turn.system}\n\n${turn.text}` : turn.text),
 };
 
-export const GrokAgentDriver = createAcpDriver(support);
+export const GrokAgentDriver = createAcpDriver(GROK_SUPPORT);

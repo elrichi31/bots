@@ -11,14 +11,17 @@ import {
   type MausState,
 } from "@/lib/mascot";
 import { BOT_AVATAR_CROPS } from "../../shared/bot-avatar";
-import { GROK_BODY_IDS, grokBodyName, grokBodyId } from "../../shared/grok-bodies";
-import { FESTIVAL_IDS, FESTIVALS, isCarvedBody, type BotBodyId } from "../../shared/bot-body";
+import { GROK_BODY_IDS, grokBodyName } from "../../shared/grok-bodies";
+import { OBJECT_BODY_IDS } from "../../shared/object-bodies";
+import { FESTIVAL_IDS, FESTIVALS, shownBotBody, type BotBodyId } from "../../shared/bot-body";
 import { BotAvatar, MausAvatar } from "./Avatar";
 import { AvatarImageGenerator } from "./AvatarImageGenerator";
 import { AvatarFraming, OrganizationAvatarIcons, RESET_MASCOT_PATCH, useAvatarImage, type AvatarPatch } from "./avatar-editing";
 import { t } from "@/lib/i18n";
 import { bodyName, colorName, expressionName, festivalName } from "@/lib/mascot-names";
+import { MascotBodyColorSwatch } from "./MascotBodyColorSwatch";
 import { MascotFaceColorPicker } from "./MascotFaceColorPicker";
+import { MascotMaterialPicker } from "./MascotMaterialPicker";
 
 export function BotProfileAvatarCard({
   bot,
@@ -119,6 +122,7 @@ export function BotProfileAvatarCard({
         {crop === "mascot" && (
           <>
             <MascotFaceColorPicker bot={bot} disabled={busy} onPatch={onPatch} />
+            <MascotMaterialPicker bot={bot} disabled={busy} onPatch={onPatch} />
             <div className="mb-2 mt-4 text-[12px] font-medium uppercase tracking-[0.08em] text-ink-secondary">
               {t("botIdentity.expression")}
             </div>
@@ -137,7 +141,7 @@ export function BotProfileAvatarCard({
                   title={expressionName(expression)}
                   aria-label={t("mascot.useExpression", { expression: expressionName(expression) })}
                 >
-                  <MausAvatar color={bot.color} faceColor={bot.mascotFaceColor} bodyId={bot.mascotBody ?? undefined} state={expression} size={42} animated={false} />
+                  <MausAvatar color={bot.color} faceColor={bot.mascotFaceColor} material={bot.mascotMaterial} bodyColor={bot.mascotBodyColor} bodyId={bot.mascotBody ?? undefined} state={expression} size={42} animated={false} />
                 </button>
               ))}
             </div>
@@ -153,17 +157,25 @@ export function BotProfileAvatarCard({
               key={color}
               type="button"
               disabled={busy}
-              aria-pressed={bot.color === color}
-              onClick={() => onPatch({ color })}
+              aria-pressed={!bot.mascotBodyColor && bot.color === color}
+              onClick={() => onPatch({ color, ...(bot.mascotBodyColor ? { mascotBodyColor: null } : {}) })}
               className={cn(
                 "size-10 rounded-full border-2 border-transparent transition-transform hover:scale-110 disabled:opacity-50",
-                bot.color === color && "ring-2 ring-accent-border ring-offset-2 ring-offset-card",
+                !bot.mascotBodyColor && bot.color === color && "ring-2 ring-accent-border ring-offset-2 ring-offset-card",
               )}
               style={{ background: colorSwatch(color) }}
               title={t(MAUS_COLOR_LABEL[color])}
               aria-label={t("mascot.useColor", { color: colorName(color) })}
             />
           ))}
+          <MascotBodyColorSwatch
+            bot={bot}
+            disabled={busy}
+            onPatch={onPatch}
+            className="size-10 transition-transform hover:scale-110"
+            selectedClassName="ring-2 ring-accent-border ring-offset-2 ring-offset-card"
+            holeClassName="bg-card"
+          />
         </div>
 
         {crop === "mascot" && (
@@ -174,6 +186,9 @@ export function BotProfileAvatarCard({
             <div className="grid grid-cols-5 gap-1.5">
               {GROK_BODY_IDS.map((id) => (
                 <BodyButton key={id} id={id} name={`Grok ${grokBodyName(id)}`} bot={bot} busy={busy} onPatch={onPatch} />
+              ))}
+              {OBJECT_BODY_IDS.map((id) => (
+                <BodyButton key={id} id={id} name={bodyName(id)} bot={bot} busy={busy} onPatch={onPatch} />
               ))}
             </div>
             {FESTIVAL_IDS.map((festival) => (
@@ -211,7 +226,7 @@ function BodyButton({ id, name, bot, busy, onPatch }: {
   busy: boolean;
   onPatch: (patch: AvatarPatch) => void;
 }) {
-  const selected = (isCarvedBody(bot.mascotBody) ? bot.mascotBody : grokBodyId(bot.mascotBody)) === id;
+  const selected = shownBotBody(bot.mascotBody) === id;
   return (
     <button
       type="button"
@@ -224,7 +239,7 @@ function BodyButton({ id, name, bot, busy, onPatch }: {
         selected ? "bg-control text-ink" : "text-ink-secondary hover:bg-control/60",
       )}
     >
-      <MausAvatar color={bot.color} faceColor={bot.mascotFaceColor} bodyId={id} size={34} animated={false} trackPointer={false} />
+      <MausAvatar color={bot.color} faceColor={bot.mascotFaceColor} material={bot.mascotMaterial} bodyColor={bot.mascotBodyColor} bodyId={id} size={34} animated={false} trackPointer={false} />
     </button>
   );
 }

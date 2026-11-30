@@ -7,18 +7,23 @@ import {
 } from "react";
 import { cn } from "@/lib/cn";
 import { avatarMarks, type AvatarKind } from "@/lib/avatar-marks";
-import { type MausColor, type MausMotion, type MausState } from "@/lib/mascot";
+import { MAUS_COLORS, type MausColor, type MausMotion, type MausState } from "@/lib/mascot";
 import type { CursorAvatarHandle } from "./CursorAvatar";
-import { avatarCropRadius, botAvatarProfile, clampAvatarFocus, clampAvatarZoom, type BotAvatarCrop, type MascotFaceColor } from "../../shared/bot-avatar";
-import { isCarvedBody, type BotBodyId } from "../../shared/bot-body";
+import { avatarCropRadius, botAvatarProfile, clampAvatarFocus, clampAvatarZoom, mascotBodyColorSchema, mascotMaterialSchema, type BotAvatarCrop, type MascotFaceColor, type MascotMaterial } from "../../shared/bot-avatar";
+import { isCarvedBody, isObjectBody, type BotBodyId } from "../../shared/bot-body";
+import { engineBody } from "../../shared/object-bodies";
 import { useFestivalDress, wornBody } from "@/lib/festival-dress";
 import { GrokAvatar } from "./GrokAvatar";
 import { grokBodyId } from "../../shared/grok-bodies";
 import { t } from "@/lib/i18n";
-import { CarvedAvatar } from "./CarvedAvatar";
+import { CarvedAvatar, vivid } from "./CarvedAvatar";
+import { ObjectAvatar } from "./ObjectAvatar";
 
 export const EYE_SCALE = 1.12;
 export const MOUTH_WEIGHT = 11;
+
+/** A bot's own body colour when it picked one, else undefined. */
+const customFill = (value: unknown): string | undefined => mascotBodyColorSchema.safeParse(value).data;
 
 export function roomAvatarGradient(color: MausColor): [string, string, string] {
   const fill = `var(--identity-${color})`;
@@ -49,6 +54,10 @@ export type MausAvatarProps = {
   bodyId?: BotBodyId;
   gradient?: [string, string, string];
   faceColor?: MascotFaceColor | null;
+  /** A custom `#rrggbb` body colour; it wins over `color` for the body only. */
+  bodyColor?: string | null;
+  /** The finish (matte, metallic or fluffy fur) of a body the engine draws (the shapes and objects); the cursor and festival bodies stay flat. */
+  material?: MascotMaterial | null;
   /** Whose face this is; a decorative mascot has none. */
   kind?: AvatarKind;
 };
@@ -74,6 +83,23 @@ function MausAvatarComponent(props: MausAvatarProps, ref: React.Ref<MausAvatarHa
       />
     );
   }
+  const definition = isObjectBody(bodyId) ? engineBody(bodyId) : undefined;
+  if (definition) {
+    return (
+      <ObjectAvatar
+        definition={definition}
+        fill={customFill(props.bodyColor) ?? vivid(MAUS_COLORS[color] ?? MAUS_COLORS.green)}
+        material={mascotMaterialSchema.safeParse(props.material).data}
+        faceColor={props.faceColor}
+        size={size}
+        state={state}
+        trackPointer={trackPointer}
+        animated={animated}
+        label={label}
+        kind={kind}
+      />
+    );
+  }
   return <GrokAvatar ref={ref} {...props} bodyId={grokBodyId(bodyId)} />;
 }
 
@@ -91,6 +117,8 @@ export type BotAvatarProps = Omit<MausAvatarProps, "color" | "gradient"> & {
     avatarFocusY?: number;
     mascotBody?: BotBodyId | null;
     mascotFaceColor?: MascotFaceColor | null;
+    mascotBodyColor?: string | null;
+    mascotMaterial?: MascotMaterial | null;
   };
 };
 
@@ -129,6 +157,8 @@ export function BotAvatar({ bot, size = 44, label, readable = false, ...mascotPr
         {...mascotProps}
         color={bot.color}
         faceColor={bot.mascotFaceColor}
+        bodyColor={bot.mascotBodyColor}
+        material={bot.mascotMaterial}
         gradient={readable ? roomAvatarGradient(bot.color) : undefined}
         size={size}
         label={label ?? bot.name}
@@ -145,6 +175,7 @@ export function BotAvatar({ bot, size = 44, label, readable = false, ...mascotPr
   return (
     <span
       {...avatarMarks("bot", "picture")}
+      data-bot-state={mascotProps.state ?? "idle"}
       className="relative block shrink-0 overflow-hidden bg-raised"
       style={{ width: size, height: size, borderRadius: radius }}
     >
